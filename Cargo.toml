@@ -1,0 +1,22 @@
+[package]
+name = "muse-windows-rust"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight unofficial Rust/WebView2 wrapper for Muse web on Windows"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "muse"
+path = "src/main.rs"
+
+[dependencies]
+tao = "0.38"
+wry = "0.58"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
