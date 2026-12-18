@@ -3,7 +3,14 @@ name: Build Windows exe
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to create (manual runs only)
+        required: false
+        default: v0.1.0
+        type: string
 
 jobs:
   build:
@@ -19,3 +26,24 @@ jobs:
           name: muse-windows-x64
           path: target/release/muse.exe
           if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download exe artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: muse-windows-x64
+          path: dist
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: muse-windows-rust ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          files: dist/muse.exe
+          fail_on_unmatched_files: true
+          generate_release_notes: true
