@@ -15,15 +15,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Test
-        run: cargo test --release
+        run: cargo test --release --bin muse-agent
       - name: Build release
-        run: cargo build --release
-      - name: Upload exes
+        run: cargo build --release --bin muse-agent
+      - name: Upload exe
         uses: actions/upload-artifact@v4
         with:
           name: muse-windows-x64
           path: |
-            target/release/muse.exe
             target/release/muse-agent.exe
           if-no-files-found: error
       - name: Publish release v0.2.0
@@ -35,8 +34,7 @@ jobs:
             muse-agent.exe: lightweight Rust PC control agent (open apps,
             windows/processes, click/type, screenshot, scoped files).
             Token auth, outbound HTTPS relay, no Tailscale.
-            muse.exe: the original lightweight Muse web wrapper.
-            Unsigned exes: SmartScreen may warn (More info -> Run anyway).
+            Unsigned exe: SmartScreen may warn (More info -> Run anyway).
+            Note: muse.exe (the v0.1.0 browser wrapper) is not in this release; get it from the v0.1.0 release.
           files: |
-            target/release/muse.exe
             target/release/muse-agent.exe
