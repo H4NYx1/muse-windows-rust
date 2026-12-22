@@ -1,6 +1,6 @@
 [package]
 name = "muse-windows-rust"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "Lightweight Rust Muse wrapper + PC control agent for Windows"
 license = "MIT"

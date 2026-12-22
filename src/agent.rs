@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 //! muse-agent: lightweight Rust PC-control agent for Windows.
 //!
 //! Replaces the official Muse desktop app's computer control with a single
@@ -23,6 +25,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -53,6 +56,39 @@ struct Config {
     /// Directories files_* actions may touch.
     #[serde(default)]
     roots: Vec<String>,
+    /// Ask on the PC (Allow/Deny popup) before each non-readonly action.
+    #[serde(default)]
+    require_approval: bool,
+    /// Tray balloon notifications (start/stop/updates/approvals).
+    #[serde(default = "default_true")]
+    notifications: bool,
+    /// Check GitHub releases for a newer version on startup.
+    #[serde(default = "default_true")]
+    update_check: bool,
+}
+fn default_true() -> bool {
+    true
+}
+
+/// Live settings mirrored from config so tray toggles apply instantly.
+static APPROVAL_REQUIRED: AtomicBool = AtomicBool::new(false);
+static NOTIFICATIONS_ON: AtomicBool = AtomicBool::new(true);
+static UPDATE_CHECK_ON: AtomicBool = AtomicBool::new(true);
+static LAST_POLL_OK: AtomicU64 = AtomicU64::new(0);
+static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
+
+fn save_setting(key: &str, value: bool) {
+    let path = config_dir().join("config.json");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(mut v) = serde_json::from_str::<Value>(&text) {
+            v[key] = json!(value);
+            let _ = std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap());
+        }
+    }
+}
+fn last_action() -> &'static Mutex<String> {
+    static LAST: std::sync::OnceLock<Mutex<String>> = std::sync::OnceLock::new();
+    LAST.get_or_init(|| Mutex::new("none yet".into()))
 }
 
 fn default_port() -> u16 {
@@ -139,6 +175,9 @@ fn load_or_create_config() -> (Config, PathBuf, bool) {
         relay_url: None,
         relay_token: None,
         roots: default_roots(),
+        require_approval: false,
+        notifications: true,
+        update_check: true,
     };
     save_config(&cfg, &path);
     (cfg, path, true)
@@ -152,6 +191,23 @@ fn save_config(cfg: &Config, path: &Path) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
+}
+
+fn log_line(msg: &str) {
+    let dir = config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("agent.log"))
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{secs}] {msg}");
+    }
+    println!("{msg}");
 }
 
 // ---------------------------------------------------------------- helpers
@@ -912,6 +968,16 @@ mod win {
 // ---------------------------------------------------------------- dispatch
 
 fn execute(cfg: &Config, action: &str, p: &Value) -> Result<Value, String> {
+    *last_action().lock().unwrap() = action.to_string();
+    #[cfg(target_os = "windows")]
+    if APPROVAL_REQUIRED.load(Ordering::SeqCst)
+        && !matches!(action, "ping" | "windows" | "processes")
+        && !tray::approve(action, p)
+    {
+        log_line(&format!("action {action} denied by user approval"));
+        tray::notify("Muse Agent", &format!("Denied: {action}"));
+        return Err("denied by user approval on the PC".into());
+    }
     match action {
         "ping" => Ok(json!({"version": VERSION, "os": std::env::consts::OS})),
         "windows" => Ok(json!({"windows": serde_json::to_value(win::windows()).unwrap()})),
@@ -1149,28 +1215,44 @@ fn handle_conn(mut stream: TcpStream, cfg: Arc<Config>, guard: Arc<AuthGuard>) {
     }
 }
 
-fn serve(cfg: Arc<Config>) {
+fn serve(cfg: Arc<Config>, running: Arc<AtomicBool>) {
     let host = if cfg.lan { "0.0.0.0" } else { "127.0.0.1" };
     let addr = format!("{host}:{}", cfg.port);
-    let listener = TcpListener::bind(&addr).unwrap_or_else(|e| panic!("bind {addr}: {e}"));
-    println!("muse-agent {VERSION} listening on http://{addr} (POST /cmd, Bearer auth)");
+    let listener = match TcpListener::bind(&addr) {
+        Ok(l) => l,
+        Err(e) => {
+            log_line(&format!("bind {addr} failed: {e}"));
+            return;
+        }
+    };
+    let _ = listener.set_nonblocking(true);
+    log_line(&format!(
+        "muse-agent {VERSION} listening on http://{addr} (POST /cmd, Bearer auth)"
+    ));
     if cfg.lan {
-        println!("WARNING: LAN mode is plain HTTP. Trusted network only; prefer relay mode.");
+        log_line("WARNING: LAN mode is plain HTTP. Trusted network only; prefer relay mode.");
     }
     let guard = Arc::new(AuthGuard {
         failures: Mutex::new(Vec::new()),
     });
-    for stream in listener.incoming() {
-        if let Ok(stream) = stream {
-            let (cfg, guard) = (cfg.clone(), guard.clone());
-            std::thread::spawn(move || handle_conn(stream, cfg, guard));
+    while running.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let (cfg, guard) = (cfg.clone(), guard.clone());
+                std::thread::spawn(move || handle_conn(stream, cfg, guard));
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
+    log_line("local API stopped");
 }
 
 // ---------------------------------------------------------------- relay client
 
-fn relay_loop(cfg: Arc<Config>) {
+fn relay_loop(cfg: Arc<Config>, running: Arc<AtomicBool>) {
     let base = cfg.relay_url.clone().unwrap().trim_end_matches('/').to_string();
     let token = cfg
         .relay_token
@@ -1184,9 +1266,9 @@ fn relay_loop(cfg: Arc<Config>) {
         }
     }
     let agent = builder.build();
-    println!("relay mode: long-polling {base} (outbound HTTPS, no inbound ports)");
+    log_line(&format!("relay mode: long-polling {base} (outbound HTTPS, no inbound ports)"));
     let mut backoff = Duration::from_secs(1);
-    loop {
+    while running.load(Ordering::SeqCst) {
         let poll = agent
             .get(&format!("{base}/poll"))
             .set("Authorization", &format!("Bearer {token}"))
@@ -1194,6 +1276,13 @@ fn relay_loop(cfg: Arc<Config>) {
         match poll {
             Ok(resp) if resp.status() == 200 => {
                 backoff = Duration::from_secs(1);
+                LAST_POLL_OK.store(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                    Ordering::SeqCst,
+                );
                 let cmd: Value = match resp.into_json() {
                     Ok(v) => v,
                     Err(_) => continue,
@@ -1201,9 +1290,13 @@ fn relay_loop(cfg: Arc<Config>) {
                 let id = cmd.get("id").cloned().unwrap_or(Value::Null);
                 let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
                 let params = cmd.get("params").cloned().unwrap_or(json!({}));
-                let result = match execute(&cfg, action, &params) {
+                let result = if !running.load(Ordering::SeqCst) {
+                    json!({"id": id, "ok": false, "error": "agent stopped"})
+                } else {
+                    match execute(&cfg, action, &params) {
                     Ok(r) => json!({"id": id, "ok": true, "result": r}),
-                    Err(e) => json!({"id": id, "ok": false, "error": e}),
+                        Err(e) => json!({"id": id, "ok": false, "error": e}),
+                    }
                 };
                 let _ = agent
                     .post(&format!("{base}/result"))
@@ -1213,12 +1306,56 @@ fn relay_loop(cfg: Arc<Config>) {
             Ok(_) => {
                 // 204: no command queued; poll again.
                 backoff = Duration::from_secs(1);
+                LAST_POLL_OK.store(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                    Ordering::SeqCst,
+                );
             }
             Err(e) => {
-                eprintln!("relay poll error: {e}; retry in {backoff:?}");
+                log_line(&format!("relay poll error: {e}; retry in {backoff:?}"));
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(Duration::from_secs(30));
             }
+        }
+    }
+    log_line("relay polling stopped");
+}
+
+// ---------------------------------------------------------------- agent control
+
+/// Start/stop the local API + relay threads (tray Start/Stop).
+struct AgentControl {
+    cfg: Arc<Config>,
+    running: Arc<AtomicBool>,
+}
+impl AgentControl {
+    fn new(cfg: Arc<Config>) -> Self {
+        Self {
+            cfg,
+            running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+    fn start(&self) {
+        if self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        log_line("agent starting");
+        if self.cfg.relay_url.is_some() {
+            let (c, r) = (self.cfg.clone(), self.running.clone());
+            std::thread::spawn(move || relay_loop(c, r));
+        }
+        let (c, r) = (self.cfg.clone(), self.running.clone());
+        std::thread::spawn(move || serve(c, r));
+    }
+    fn stop(&self) {
+        if self.running.swap(false, Ordering::SeqCst) {
+            log_line("agent stopping (relay poll may take up to ~25s to notice)");
         }
     }
 }
@@ -1229,6 +1366,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (mut cfg, path, created) = load_or_create_config();
 
+    #[cfg(target_os = "windows")]
+    if args.iter().any(|a| a == "--setup" || a == "--rotate-token" || a == "--console") {
+        attach_console();
+    }
     if args.iter().any(|a| a == "--rotate-token") {
         cfg.token = random_hex(32);
         save_config(&cfg, &path);
@@ -1259,12 +1400,857 @@ fn main() {
         }
     }
 
+    APPROVAL_REQUIRED.store(cfg.require_approval, Ordering::SeqCst);
+    NOTIFICATIONS_ON.store(cfg.notifications, Ordering::SeqCst);
+    UPDATE_CHECK_ON.store(cfg.update_check, Ordering::SeqCst);
     let cfg = Arc::new(cfg);
-    if cfg.relay_url.is_some() {
-        let relay_cfg = cfg.clone();
-        std::thread::spawn(move || relay_loop(relay_cfg));
+    let control = Arc::new(AgentControl::new(cfg));
+    #[cfg(target_os = "windows")]
+    {
+        if args.iter().any(|a| a == "--console") {
+            control.start();
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        // Default on Windows: tray app, no terminal window.
+        tray::run(control, !args.iter().any(|a| a == "--tray"));
+        return;
     }
-    serve(cfg);
+    #[cfg(not(target_os = "windows"))]
+    {
+        control.start();
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- tray + window UI (Windows)
+
+#[cfg(target_os = "windows")]
+mod tray {
+    use super::{
+        config_dir, last_action, log_line, save_setting, AgentControl, APPROVAL_REQUIRED,
+        LAST_POLL_OK, NOTIFICATIONS_ON, TRAY_HWND, UPDATE_CHECK_ON, VERSION,
+    };
+    use std::ffi::c_void;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    type Hwnd = *mut c_void;
+    const WM_APP: u32 = 0x8000;
+    const WM_TRAY: u32 = WM_APP + 1;
+    const WM_COMMAND: u32 = 0x0111;
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_TIMER: u32 = 0x0113;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_LBUTTONDBLCLK: u32 = 0x0203;
+    const ID_STATUS: usize = 1001;
+    const ID_START: usize = 1002;
+    const ID_STOP: usize = 1003;
+    const ID_AUTOSTART: usize = 1004;
+    const ID_LOG: usize = 1005;
+    const ID_QUIT: usize = 1006;
+    const ID_OPEN: usize = 1007;
+    const ID_UPDATE: usize = 1008;
+    const ID_APPROVAL: usize = 1009;
+    const ID_NOTIFY: usize = 1010;
+    const ID_CONFIG: usize = 1011;
+    // window controls
+    const C_STATUS: usize = 2001;
+    const C_RELAY: usize = 2002;
+    const C_LOG: usize = 2011;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    struct Msg {
+        hwnd: Hwnd,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt: Point,
+        private: u32,
+    }
+    #[repr(C)]
+    struct WndClass {
+        style: u32,
+        wnd_proc: Option<extern "system" fn(Hwnd, u32, usize, isize) -> isize>,
+        cls_extra: i32,
+        wnd_extra: i32,
+        instance: *mut c_void,
+        icon: *mut c_void,
+        cursor: *mut c_void,
+        background: *mut c_void,
+        menu_name: *const u16,
+        class_name: *const u16,
+    }
+    #[repr(C)]
+    struct NotifyIconData {
+        cb_size: u32,
+        hwnd: Hwnd,
+        id: u32,
+        flags: u32,
+        callback_message: u32,
+        icon: *mut c_void,
+        tip: [u16; 128],
+        state: u32,
+        state_mask: u32,
+        info: [u16; 256],
+        timeout_or_version: u32,
+        info_title: [u16; 64],
+        info_flags: u32,
+        guid: [u8; 16],
+        balloon_icon: *mut c_void,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassW(c: *const WndClass) -> u16;
+        fn CreateWindowExW(
+            ex: u32,
+            class: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: Hwnd,
+            menu: *mut c_void,
+            inst: *mut c_void,
+            param: *mut c_void,
+        ) -> Hwnd;
+        fn DefWindowProcW(h: Hwnd, m: u32, w: usize, l: isize) -> isize;
+        fn GetMessageW(m: *mut Msg, h: Hwnd, min: u32, max: u32) -> i32;
+        fn TranslateMessage(m: *const Msg) -> i32;
+        fn DispatchMessageW(m: *const Msg) -> isize;
+        fn PostQuitMessage(code: i32);
+        fn DestroyWindow(h: Hwnd) -> i32;
+        fn ShowWindow(h: Hwnd, cmd: i32) -> i32;
+        fn IsWindowVisible(h: Hwnd) -> i32;
+        fn SetWindowTextW(h: Hwnd, text: *const u16) -> i32;
+        fn SendMessageW(h: Hwnd, m: u32, w: usize, l: isize) -> isize;
+        fn SetTimer(h: Hwnd, id: usize, ms: u32, cb: *mut c_void) -> usize;
+        fn LoadIconW(inst: *mut c_void, name: *const u16) -> *mut c_void;
+        fn LoadCursorW(inst: *mut c_void, name: *const u16) -> *mut c_void;
+        fn CreatePopupMenu() -> *mut c_void;
+        fn AppendMenuW(menu: *mut c_void, flags: u32, id: usize, text: *const u16) -> i32;
+        fn TrackPopupMenu(
+            menu: *mut c_void,
+            flags: u32,
+            x: i32,
+            y: i32,
+            reserved: i32,
+            hwnd: Hwnd,
+            rect: *const c_void,
+        ) -> i32;
+        fn DestroyMenu(menu: *mut c_void) -> i32;
+        fn GetCursorPos(p: *mut Point) -> i32;
+        fn SetForegroundWindow(h: Hwnd) -> i32;
+        fn MessageBoxW(h: Hwnd, text: *const u16, caption: *const u16, kind: u32) -> i32;
+        fn GetDlgItem(h: Hwnd, id: i32) -> Hwnd;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn GetStockObject(i: i32) -> *mut c_void;
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn Shell_NotifyIconW(msg: u32, data: *mut NotifyIconData) -> i32;
+        fn ShellExecuteW(
+            h: Hwnd,
+            op: *const u16,
+            file: *const u16,
+            params: *const u16,
+            dir: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn CreateMutexW(attr: *mut c_void, owner: i32, name: *const u16) -> *mut c_void;
+        fn GetLastError() -> u32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            key: *mut c_void,
+            sub: *const u16,
+            opts: u32,
+            sam: u32,
+            out: *mut *mut c_void,
+        ) -> i32;
+        fn RegQueryValueExW(
+            key: *mut c_void,
+            name: *const u16,
+            reserved: *mut u32,
+            ty: *mut u32,
+            data: *mut u8,
+            len: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            key: *mut c_void,
+            name: *const u16,
+            reserved: u32,
+            ty: u32,
+            data: *const u8,
+            len: u32,
+        ) -> i32;
+        fn RegDeleteValueW(key: *mut c_void, name: *const u16) -> i32;
+        fn RegCloseKey(key: *mut c_void) -> i32;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+    static mut CONTROL: Option<Arc<AgentControl>> = None;
+    fn control() -> Arc<AgentControl> {
+        unsafe { CONTROL.clone().expect("tray control") }
+    }
+    fn main_hwnd() -> Hwnd {
+        TRAY_HWND.load(Ordering::SeqCst) as Hwnd
+    }
+
+    // ------------------------------------------------------------ autostart
+    fn run_key(write: bool) -> Option<*mut c_void> {
+        let sub = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        let mut key: *mut c_void = std::ptr::null_mut();
+        let sam = if write { 0x0002 } else { 0x0001 };
+        let rc = unsafe {
+            RegOpenKeyExW(0x80000001usize as *mut c_void, sub.as_ptr(), 0, sam, &mut key)
+        };
+        if rc == 0 {
+            Some(key)
+        } else {
+            None
+        }
+    }
+    pub fn autostart_enabled() -> bool {
+        match run_key(false) {
+            Some(key) => {
+                let name = wide("MuseAgent");
+                let mut len = 0u32;
+                let rc = unsafe {
+                    RegQueryValueExW(
+                        key,
+                        name.as_ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut len,
+                    )
+                };
+                unsafe { RegCloseKey(key) };
+                rc == 0
+            }
+            None => false,
+        }
+    }
+    fn set_autostart(on: bool) {
+        if let Some(key) = run_key(true) {
+            let name = wide("MuseAgent");
+            unsafe {
+                if on {
+                    let exe = std::env::current_exe()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let cmd = wide(&format!("\"{exe}\" --tray"));
+                    RegSetValueExW(
+                        key,
+                        name.as_ptr(),
+                        0,
+                        1,
+                        cmd.as_ptr() as *const u8,
+                        (cmd.len() * 2) as u32,
+                    );
+                } else {
+                    RegDeleteValueW(key, name.as_ptr());
+                }
+                RegCloseKey(key);
+            }
+            log_line(&format!("autostart {}", if on { "enabled" } else { "disabled" }));
+        }
+    }
+
+    // ------------------------------------------------------------ tray icon / notifications
+    fn notify_data(hwnd: Hwnd) -> NotifyIconData {
+        let running = control().is_running();
+        let tip_text = format!(
+            "Muse Agent {VERSION} - {}",
+            if running { "Running" } else { "Stopped" }
+        );
+        let mut tip = [0u16; 128];
+        for (i, c) in tip_text.encode_utf16().take(127).enumerate() {
+            tip[i] = c;
+        }
+        NotifyIconData {
+            cb_size: std::mem::size_of::<NotifyIconData>() as u32,
+            hwnd,
+            id: 1,
+            flags: 0x1 | 0x2 | 0x4,
+            callback_message: WM_TRAY,
+            icon: unsafe { LoadIconW(std::ptr::null_mut(), 32512usize as *const u16) },
+            tip,
+            state: 0,
+            state_mask: 0,
+            info: [0; 256],
+            timeout_or_version: 0,
+            info_title: [0; 64],
+            info_flags: 0,
+            guid: [0; 16],
+            balloon_icon: std::ptr::null_mut(),
+        }
+    }
+    fn refresh_tip(hwnd: Hwnd) {
+        let mut data = notify_data(hwnd);
+        unsafe { Shell_NotifyIconW(1, &mut data) };
+    }
+    pub fn notify(title: &str, body: &str) {
+        if !NOTIFICATIONS_ON.load(Ordering::SeqCst) {
+            return;
+        }
+        let hwnd = main_hwnd();
+        if hwnd.is_null() {
+            return;
+        }
+        let mut data = notify_data(hwnd);
+        data.flags |= 0x10; // NIF_INFO
+        for (i, c) in body.encode_utf16().take(255).enumerate() {
+            data.info[i] = c;
+        }
+        for (i, c) in title.encode_utf16().take(63).enumerate() {
+            data.info_title[i] = c;
+        }
+        data.info_flags = 1; // NIIF_INFO
+        unsafe { Shell_NotifyIconW(1, &mut data) };
+    }
+
+    // ------------------------------------------------------------ approvals
+    pub fn approve(action: &str, params: &serde_json::Value) -> bool {
+        let mut summary = params.to_string();
+        if summary.len() > 300 {
+            summary.truncate(300);
+            summary.push_str("...");
+        }
+        let text = wide(&format!(
+            "Allow this PC action?\n\nAction: {action}\nParams: {summary}"
+        ));
+        let cap = wide("Muse Agent - approval");
+        // MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST
+        let rc = unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                cap.as_ptr(),
+                0x4 | 0x20 | 0x10000 | 0x40000,
+            )
+        };
+        rc == 6 // IDYES
+    }
+
+    // ------------------------------------------------------------ updates
+    fn parse_ver(s: &str) -> (u64, u64, u64) {
+        let mut it = s.trim_start_matches('v').split('.').map(|x| {
+            x.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u64>()
+                .unwrap_or(0)
+        });
+        (
+            it.next().unwrap_or(0),
+            it.next().unwrap_or(0),
+            it.next().unwrap_or(0),
+        )
+    }
+    pub fn check_update(manual: bool) {
+        std::thread::spawn(move || {
+            let url =
+                "https://api.github.com/repos/H4NYx1/muse-windows-rust/releases/latest";
+            let resp = ureq::get(url)
+                .set("User-Agent", "muse-agent")
+                .call();
+            let tag = match resp {
+                Ok(r) => r
+                    .into_json::<serde_json::Value>()
+                    .ok()
+                    .and_then(|v| {
+                        v.get("tag_name")
+                            .and_then(|t| t.as_str())
+                            .map(String::from)
+                    }),
+                Err(e) => {
+                    log_line(&format!("update check failed: {e}"));
+                    if manual {
+                        notify("Muse Agent", "Update check failed (see log)");
+                    }
+                    return;
+                }
+            };
+            match tag {
+                Some(tag) if parse_ver(&tag) > parse_ver(VERSION) => {
+                    log_line(&format!("update available: {tag} (current {VERSION})"));
+                    notify(
+                        "Muse Agent update",
+                        &format!("{tag} is available (you have {VERSION})"),
+                    );
+                    if manual {
+                        let text = wide(&format!(
+                            "{tag} is available (you have {VERSION}).\nOpen the download page?"
+                        ));
+                        let cap = wide("Muse Agent update");
+                        let rc = unsafe {
+                            MessageBoxW(
+                                std::ptr::null_mut(),
+                                text.as_ptr(),
+                                cap.as_ptr(),
+                                0x4 | 0x40 | 0x10000,
+                            )
+                        };
+                        if rc == 6 {
+                            let op = wide("open");
+                            let file = wide(
+                                "https://github.com/H4NYx1/muse-windows-rust/releases/latest",
+                            );
+                            unsafe {
+                                ShellExecuteW(
+                                    std::ptr::null_mut(),
+                                    op.as_ptr(),
+                                    file.as_ptr(),
+                                    std::ptr::null(),
+                                    std::ptr::null(),
+                                    1,
+                                )
+                            };
+                        }
+                    }
+                }
+                Some(tag) => {
+                    log_line(&format!("up to date ({VERSION}, latest {tag})"));
+                    if manual {
+                        notify("Muse Agent", &format!("Up to date ({VERSION})"));
+                    }
+                }
+                None => log_line("update check: no tag in response"),
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ window UI
+    fn child(
+        parent: Hwnd,
+        class: &str,
+        text: &str,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        id: usize,
+    ) -> Hwnd {
+        let cls = wide(class);
+        let txt = wide(text);
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                txt.as_ptr(),
+                0x40000000 | 0x10000000 | style, // WS_CHILD|WS_VISIBLE|style
+                x,
+                y,
+                w,
+                h,
+                parent,
+                id as *mut c_void,
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::null_mut(),
+            );
+            // DEFAULT_GUI_FONT = 17, WM_SETFONT = 0x30
+            SendMessageW(hwnd, 0x30, GetStockObject(17) as usize, 1);
+            hwnd
+        }
+    }
+    fn set_text(hwnd: Hwnd, text: &str) {
+        let t = wide(text);
+        unsafe { SetWindowTextW(hwnd, t.as_ptr()) };
+    }
+    fn check_state(parent: Hwnd, id: usize) -> bool {
+        unsafe {
+            let h = GetDlgItem(parent, id as i32);
+            SendMessageW(h, 0xF0, 0, 0) == 1 // BM_GETCHECK == BST_CHECKED
+        }
+    }
+    fn set_check(parent: Hwnd, id: usize, on: bool) {
+        unsafe {
+            let h = GetDlgItem(parent, id as i32);
+            SendMessageW(h, 0xF1, if on { 1 } else { 0 }, 0); // BM_SETCHECK
+        }
+    }
+    fn refresh_ui(hwnd: Hwnd) {
+        let ctl = control();
+        let running = ctl.is_running();
+        let last_poll = LAST_POLL_OK.load(Ordering::SeqCst);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let poll_text = if ctl.cfg.relay_url.is_none() {
+            "relay: not configured (local only)".to_string()
+        } else if last_poll == 0 {
+            "relay: no successful poll yet".to_string()
+        } else {
+            format!("relay: connected, last poll {}s ago", now.saturating_sub(last_poll))
+        };
+        unsafe {
+            set_text(
+                GetDlgItem(hwnd, C_STATUS as i32),
+                &format!(
+                    "Status: {}    Last action: {}",
+                    if running { "Running" } else { "Stopped" },
+                    last_action().lock().unwrap()
+                ),
+            );
+            set_text(
+                GetDlgItem(hwnd, C_RELAY as i32),
+                &format!(
+                    "{poll_text}\n{}",
+                    ctl.cfg.relay_url.clone().unwrap_or_default()
+                ),
+            );
+            // log tail, only when it grew (avoid scroll reset every second)
+            static mut LAST_LOG_LEN: u64 = 0;
+            let log_path = config_dir().join("agent.log");
+            let len = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+            if len != LAST_LOG_LEN {
+                LAST_LOG_LEN = len;
+                let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+                let tail: String = text
+                    .chars()
+                    .skip(text.chars().count().saturating_sub(8000))
+                    .collect();
+                set_text(
+                    GetDlgItem(hwnd, C_LOG as i32),
+                    &tail.replace('\n', "\r\n"),
+                );
+            }
+        }
+    }
+    fn create_controls(hwnd: Hwnd) {
+        child(hwnd, "STATIC", &format!("Muse Agent {VERSION}"), 0, 16, 12, 480, 22, 0);
+        child(hwnd, "STATIC", "Status: -", 0, 16, 40, 480, 20, C_STATUS);
+        child(hwnd, "STATIC", "relay: -", 0, 16, 62, 480, 36, C_RELAY);
+        child(hwnd, "BUTTON", "Start", 0, 16, 104, 90, 30, ID_START);
+        child(hwnd, "BUTTON", "Stop", 0, 114, 104, 90, 30, ID_STOP);
+        child(hwnd, "BUTTON", "Check for updates", 0, 212, 104, 140, 30, ID_UPDATE);
+        child(hwnd, "BUTTON", "Open log", 0, 360, 104, 90, 30, ID_LOG);
+        // BS_AUTOCHECKBOX = 3
+        child(hwnd, "BUTTON", "Start with Windows", 3, 16, 146, 200, 22, ID_AUTOSTART);
+        child(
+            hwnd,
+            "BUTTON",
+            "Require approval for actions",
+            3,
+            16,
+            172,
+            260,
+            22,
+            ID_APPROVAL,
+        );
+        child(hwnd, "BUTTON", "Notifications", 3, 16, 198, 200, 22, ID_NOTIFY);
+        child(hwnd, "BUTTON", "Open config folder", 0, 320, 168, 150, 30, ID_CONFIG);
+        // ES_MULTILINE|ES_READONLY|WS_VSCROLL|WS_BORDER
+        child(
+            hwnd,
+            "EDIT",
+            "",
+            0x4 | 0x800 | 0x200000 | 0x800000,
+            16,
+            232,
+            488,
+            280,
+            C_LOG,
+        );
+        set_check(hwnd, ID_AUTOSTART, autostart_enabled());
+        set_check(hwnd, ID_APPROVAL, APPROVAL_REQUIRED.load(Ordering::SeqCst));
+        set_check(hwnd, ID_NOTIFY, NOTIFICATIONS_ON.load(Ordering::SeqCst));
+    }
+    fn open_window(hwnd: Hwnd) {
+        unsafe {
+            ShowWindow(hwnd, 5); // SW_SHOW
+            SetForegroundWindow(hwnd);
+        }
+        refresh_ui(hwnd);
+    }
+
+    fn show_menu(hwnd: Hwnd) {
+        let ctl = control();
+        let running = ctl.is_running();
+        unsafe {
+            let menu = CreatePopupMenu();
+            let add = |flags: u32, id: usize, text: &str| {
+                let t = wide(text);
+                AppendMenuW(menu, flags, id, t.as_ptr());
+            };
+            add(
+                1,
+                ID_STATUS,
+                &format!(
+                    "Muse Agent {VERSION} - {}",
+                    if running { "Running" } else { "Stopped" }
+                ),
+            );
+            add(0, ID_OPEN, "Open");
+            add(0x800, 0, "");
+            add(if running { 1 } else { 0 }, ID_START, "Start");
+            add(if running { 0 } else { 1 }, ID_STOP, "Stop");
+            add(0x800, 0, "");
+            add(
+                if autostart_enabled() { 8 } else { 0 },
+                ID_AUTOSTART,
+                "Start with Windows",
+            );
+            add(
+                if APPROVAL_REQUIRED.load(Ordering::SeqCst) {
+                    8
+                } else {
+                    0
+                },
+                ID_APPROVAL,
+                "Require approval for actions",
+            );
+            add(
+                if NOTIFICATIONS_ON.load(Ordering::SeqCst) {
+                    8
+                } else {
+                    0
+                },
+                ID_NOTIFY,
+                "Notifications",
+            );
+            add(0x800, 0, "");
+            add(0, ID_UPDATE, "Check for updates");
+            add(0, ID_LOG, "Open log");
+            add(0x800, 0, "");
+            add(0, ID_QUIT, "Quit");
+            let mut pt = Point::default();
+            GetCursorPos(&mut pt);
+            SetForegroundWindow(hwnd);
+            TrackPopupMenu(menu, 0x0002, pt.x, pt.y, 0, hwnd, std::ptr::null());
+            DestroyMenu(menu);
+        }
+    }
+
+    fn handle_command(hwnd: Hwnd, id: usize) {
+        match id {
+            ID_OPEN => open_window(hwnd),
+            ID_START => {
+                control().start();
+                notify("Muse Agent", "Running");
+            }
+            ID_STOP => {
+                control().stop();
+                notify("Muse Agent", "Stopped");
+            }
+            ID_AUTOSTART => {
+                // From window checkbox the state already flipped; from menu toggle.
+                let want = if unsafe { IsWindowVisible(hwnd) } != 0
+                    && check_state(hwnd, ID_AUTOSTART) != autostart_enabled()
+                {
+                    check_state(hwnd, ID_AUTOSTART)
+                } else {
+                    !autostart_enabled()
+                };
+                set_autostart(want);
+                set_check(hwnd, ID_AUTOSTART, want);
+            }
+            ID_APPROVAL => {
+                let want = !APPROVAL_REQUIRED.load(Ordering::SeqCst);
+                APPROVAL_REQUIRED.store(want, Ordering::SeqCst);
+                save_setting("require_approval", want);
+                set_check(hwnd, ID_APPROVAL, want);
+                log_line(&format!("require_approval={want}"));
+            }
+            ID_NOTIFY => {
+                let want = !NOTIFICATIONS_ON.load(Ordering::SeqCst);
+                NOTIFICATIONS_ON.store(want, Ordering::SeqCst);
+                save_setting("notifications", want);
+                set_check(hwnd, ID_NOTIFY, want);
+            }
+            ID_UPDATE => check_update(true),
+            ID_LOG => {
+                let log = config_dir().join("agent.log");
+                let op = wide("open");
+                let file = wide(&log.to_string_lossy());
+                unsafe {
+                    ShellExecuteW(
+                        std::ptr::null_mut(),
+                        op.as_ptr(),
+                        file.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        1,
+                    )
+                };
+            }
+            ID_CONFIG => {
+                let op = wide("open");
+                let file = wide(&config_dir().to_string_lossy());
+                unsafe {
+                    ShellExecuteW(
+                        std::ptr::null_mut(),
+                        op.as_ptr(),
+                        file.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        1,
+                    )
+                };
+            }
+            ID_QUIT => {
+                control().stop();
+                let mut data = notify_data(hwnd);
+                unsafe {
+                    Shell_NotifyIconW(2, &mut data);
+                    DestroyWindow(hwnd);
+                }
+            }
+            _ => {}
+        }
+        refresh_tip(hwnd);
+        refresh_ui(hwnd);
+    }
+
+    extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+        unsafe {
+            match msg {
+                WM_TRAY => {
+                    match lparam as u32 {
+                        WM_RBUTTONUP => show_menu(hwnd),
+                        WM_LBUTTONUP | WM_LBUTTONDBLCLK => open_window(hwnd),
+                        _ => {}
+                    }
+                    0
+                }
+                WM_COMMAND => {
+                    handle_command(hwnd, wparam & 0xffff);
+                    0
+                }
+                WM_CLOSE => {
+                    // Close button hides to tray, like native apps. Quit is in tray menu.
+                    ShowWindow(hwnd, 0);
+                    0
+                }
+                WM_TIMER => {
+                    if IsWindowVisible(hwnd) != 0 {
+                        refresh_ui(hwnd);
+                    }
+                    0
+                }
+                WM_DESTROY => {
+                    PostQuitMessage(0);
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+    }
+
+    pub fn run(ctl: Arc<AgentControl>, show_window: bool) {
+        unsafe {
+            let mutex_name = wide(r"Local\MuseAgentTray");
+            CreateMutexW(std::ptr::null_mut(), 0, mutex_name.as_ptr());
+            if GetLastError() == 183 {
+                let text = wide("Muse Agent is already running in the system tray.");
+                let cap = wide("Muse Agent");
+                MessageBoxW(std::ptr::null_mut(), text.as_ptr(), cap.as_ptr(), 0x40);
+                return;
+            }
+            CONTROL = Some(ctl.clone());
+            let class_name = wide("MuseAgentTrayWindow");
+            let wc = WndClass {
+                style: 0,
+                wnd_proc: Some(wnd_proc),
+                cls_extra: 0,
+                wnd_extra: 0,
+                instance: GetModuleHandleW(std::ptr::null()),
+                icon: LoadIconW(std::ptr::null_mut(), 32512usize as *const u16),
+                cursor: LoadCursorW(std::ptr::null_mut(), 32512usize as *const u16),
+                background: (6usize) as *mut c_void, // COLOR_WINDOW+1
+                menu_name: std::ptr::null(),
+                class_name: class_name.as_ptr(),
+            };
+            RegisterClassW(&wc);
+            let title = wide("Muse Agent");
+            // WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX, not visible yet
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                0x00CF0000 & !0x00010000,
+                200,
+                120,
+                540,
+                560,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::null_mut(),
+            );
+            TRAY_HWND.store(hwnd as usize, Ordering::SeqCst);
+            create_controls(hwnd);
+            ctl.start();
+            let mut data = notify_data(hwnd);
+            Shell_NotifyIconW(0, &mut data); // NIM_ADD
+            SetTimer(hwnd, 1, 1000, std::ptr::null_mut());
+            log_line("tray app started (no terminal)");
+            notify("Muse Agent", &format!("Running ({VERSION})"));
+            if UPDATE_CHECK_ON.load(Ordering::SeqCst) {
+                check_update(false);
+            }
+            if show_window {
+                open_window(hwnd);
+            }
+            let mut msg = Msg {
+                hwnd: std::ptr::null_mut(),
+                message: 0,
+                wparam: 0,
+                lparam: 0,
+                time: 0,
+                pt: Point::default(),
+                private: 0,
+            };
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            ctl.stop();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn attach_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(pid: u32) -> i32;
+        fn AllocConsole() -> i32;
+    }
+    unsafe {
+        // ATTACH_PARENT_PROCESS = -1; fall back to a fresh console.
+        if AttachConsole(0xFFFFFFFF) == 0 {
+            AllocConsole();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1297,6 +2283,9 @@ mod tests {
             relay_url: None,
             relay_token: None,
             roots: vec![dir.to_string_lossy().into_owned()],
+            require_approval: false,
+            notifications: true,
+            update_check: true,
         };
         assert!(scoped_path(&cfg, dir.join("ok.txt").to_str().unwrap(), true).is_ok());
         assert!(scoped_path(&cfg, dir.join("new.txt").to_str().unwrap(), false).is_ok());

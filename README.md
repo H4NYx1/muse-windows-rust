@@ -8,7 +8,7 @@ Not affiliated with Meta.
 | Version | Download | What it is |
 |---|---|---|
 | **v0.1.0** | `muse.exe` | **Browser wrapper.** A small native window (tao + wry/WebView2) that opens Muse web, instead of the heavy official desktop app / a full browser tab. It does **not** control your PC. |
-| **v0.2.1** (latest) | `muse-agent.exe` | **PC control agent.** A single native exe that lets an AI agent control this PC: open apps, list windows/processes, click, type, key combos, scroll, screenshot (PNG), clipboard, and file list/read/write scoped to configured folders. Token-authenticated. It is **not** a chat window. |
+| **v0.3.0** (latest) | `muse-agent.exe` | **PC control agent, native tray app.** No terminal: tray icon + window UI (status, relay connection, last action, live log), Start/Stop, Start with Windows, opt-in approval popups before actions, notifications, update check. Lets an AI agent control this PC: open apps, windows/processes, click, type, keys, scroll, screenshot, clipboard, scoped files. Token-authenticated. It is **not** a chat window. |
 
 The two are separate downloads in separate releases:
 
@@ -16,7 +16,7 @@ The two are separate downloads in separate releases:
   **v0.1.0** release. It is intentionally **not** included in v0.2.0.
 - Want *PC control* (replacing the official Muse desktop app's computer
   control, which used ~518 MB RAM / 13 processes) → get `muse-agent.exe`
-  from the **v0.2.1** release, then follow Agent setup below.
+  from the **v0.3.0** release, then follow Agent setup below.
 - Want both → download each exe from its own release; they run independently.
 
 For remote control the agent needs **no Tailscale and no port forwarding** —
@@ -32,8 +32,21 @@ Unsigned, so SmartScreen may warn: *More info → Run anyway*.
 
 ```powershell
 .\muse-agent.exe --setup     # creates config, prints your token once
-.\muse-agent.exe             # local API on 127.0.0.1:8765
+.\muse-agent.exe             # tray app + window, agent running, no terminal
+.\muse-agent.exe --tray      # start hidden in tray (used by autostart)
+.\muse-agent.exe --console   # old terminal mode (debugging)
 ```
+
+Tray/window: left-click tray icon opens the window, right-click for menu
+(Open, Start, Stop, Start with Windows, Require approval, Notifications,
+Check for updates, Open log, Quit). Closing the window hides it to the
+tray; Quit stops the agent. Settings persist in config.json
+(`require_approval`, `notifications`, `update_check`). Log:
+`%LOCALAPPDATA%\MuseAgent\agent.log`.
+
+Approval mode (off by default): when on, every non-readonly action shows
+an Allow/Deny popup on the PC first; denied actions return an error to
+the controller. Readonly `ping`/`windows`/`processes` never prompt.
 
 Config: `%LOCALAPPDATA%\MuseAgent\config.json`
 (token, port, `lan`, `relay_url`, `relay_token`, file `roots` —
@@ -210,7 +223,7 @@ Rust stable (MSVC on Windows) + VS Build Tools C++ workload. (WebView2
 runtime is only needed for the v0.1.0 `muse.exe` wrapper.)
 
 ```powershell
-cargo build --release --bin muse-agent   # v0.2.1 PC control agent
+cargo build --release --bin muse-agent   # v0.3.0 PC control agent (tray app)
 .\target\release\muse-agent.exe --setup
 # cargo build --release --bin muse       # v0.1.0 browser wrapper (optional)
 ```
