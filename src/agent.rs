@@ -1176,9 +1176,14 @@ fn relay_loop(cfg: Arc<Config>) {
         .relay_token
         .clone()
         .unwrap_or_else(|| cfg.token.clone());
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(40))
-        .build();
+    let mut builder = ureq::AgentBuilder::new().timeout(Duration::from_secs(40));
+    // Honor HTTPS_PROXY/https_proxy if set (corporate / filtered networks).
+    if let Ok(proxy) = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")) {
+        if let Ok(p) = ureq::Proxy::new(&proxy) {
+            builder = builder.proxy(p);
+        }
+    }
+    let agent = builder.build();
     println!("relay mode: long-polling {base} (outbound HTTPS, no inbound ports)");
     let mut backoff = Duration::from_secs(1);
     loop {

@@ -8,7 +8,7 @@ Not affiliated with Meta.
 | Version | Download | What it is |
 |---|---|---|
 | **v0.1.0** | `muse.exe` | **Browser wrapper.** A small native window (tao + wry/WebView2) that opens Muse web, instead of the heavy official desktop app / a full browser tab. It does **not** control your PC. |
-| **v0.2.0** (latest) | `muse-agent.exe` | **PC control agent.** A single native exe that lets an AI agent control this PC: open apps, list windows/processes, click, type, key combos, scroll, screenshot (PNG), clipboard, and file list/read/write scoped to configured folders. Token-authenticated. It is **not** a chat window. |
+| **v0.2.1** (latest) | `muse-agent.exe` | **PC control agent.** A single native exe that lets an AI agent control this PC: open apps, list windows/processes, click, type, key combos, scroll, screenshot (PNG), clipboard, and file list/read/write scoped to configured folders. Token-authenticated. It is **not** a chat window. |
 
 The two are separate downloads in separate releases:
 
@@ -16,7 +16,7 @@ The two are separate downloads in separate releases:
   **v0.1.0** release. It is intentionally **not** included in v0.2.0.
 - Want *PC control* (replacing the official Muse desktop app's computer
   control, which used ~518 MB RAM / 13 processes) → get `muse-agent.exe`
-  from the **v0.2.0** release, then follow Agent setup below.
+  from the **v0.2.1** release, then follow Agent setup below.
 - Want both → download each exe from its own release; they run independently.
 
 For remote control the agent needs **no Tailscale and no port forwarding** —
@@ -56,7 +56,7 @@ Paste this to your agent (Muse, ChatGPT, etc.) and follow its prompts:
 Set up the muse-agent relay for me, step by step, and verify it works.
 
 Repo: https://github.com/H4NYx1/muse-windows-rust
-- v0.2.0 muse-agent.exe is the PC control agent (already downloaded).
+- v0.2.1 muse-agent.exe is the PC control agent (already downloaded). Note: v0.2.0 relay mode was broken ("Unknown Scheme: no TLS backend"); v0.2.1 fixes it with rustls.
 - relay/worker.js + relay/wrangler.toml is the Cloudflare relay.
 
 Rules:
@@ -210,7 +210,7 @@ Rust stable (MSVC on Windows) + VS Build Tools C++ workload. (WebView2
 runtime is only needed for the v0.1.0 `muse.exe` wrapper.)
 
 ```powershell
-cargo build --release --bin muse-agent   # v0.2.0 PC control agent
+cargo build --release --bin muse-agent   # v0.2.1 PC control agent
 .\target\release\muse-agent.exe --setup
 # cargo build --release --bin muse       # v0.1.0 browser wrapper (optional)
 ```
