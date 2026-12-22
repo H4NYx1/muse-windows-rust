@@ -41,26 +41,128 @@ default Desktop/Documents/Downloads). `--rotate-token` mints a new token.
 
 ### Remote control via relay (recommended)
 
-1. Deploy the relay (free Cloudflare account):
+The relay is a tiny Cloudflare Worker + Durable Object in [`relay/`](relay/).
+**Deploy it on your own Cloudflare account** — never use someone else's
+relay URL, and never share your tokens. Whoever holds the controller token
+controls your PC. The free Cloudflare plan is enough. The agent only ever
+dials out over HTTPS; nothing inbound reaches the PC, no Tailscale, no port
+forwarding.
+
+#### Option A — let your AI agent set it up (copy-paste prompt)
+
+Paste this to your agent (Muse, ChatGPT, etc.) and follow its prompts:
+
+```text
+Set up the muse-agent relay for me, step by step, and verify it works.
+
+Repo: https://github.com/H4NYx1/muse-windows-rust
+- v0.2.0 muse-agent.exe is the PC control agent (already downloaded).
+- relay/worker.js + relay/wrangler.toml is the Cloudflare relay.
+
+Rules:
+1. Deploy the relay to MY OWN Cloudflare account only. Ask me to sign in /
+   authorize Wrangler myself; never ask me to paste a Cloudflare API token,
+   password, or any secret into chat.
+2. Generate two different random 256-bit tokens: AGENT_TOKEN (PC agent only)
+   and CONTROLLER_TOKEN (controller only). Store them only as Cloudflare
+   Worker secrets (wrangler secret put) and, for AGENT_TOKEN, in
+   %LOCALAPPDATA%\MuseAgent\config.json as relay_token. Never print tokens
+   in chat, commit them, or write them to any other file. If you must hand
+   me CONTROLLER_TOKEN, tell me to save it in my password manager and
+   delete it from chat/history.
+3. Deploy: cd relay && npx wrangler deploy, then
+   npx wrangler secret put AGENT_TOKEN and
+   npx wrangler secret put CONTROLLER_TOKEN.
+   My relay URL will be https://muse-relay.<my-subdomain>.workers.dev —
+   confirm GET /health returns {"ok":true} and unauthenticated /poll is 401.
+4. Configure the PC: set relay_url to my relay URL and relay_token to
+   AGENT_TOKEN in %LOCALAPPDATA%\MuseAgent\config.json (or run
+   .\muse-agent.exe --relay https://muse-relay.<my-subdomain>.workers.dev
+   after setting relay_token), then start muse-agent.exe and confirm it
+   says it is long-polling the relay.
+5. Test from the controller side with tools/agentctl.py: ping first, then
+   windows. Report the results without showing any token.
+6. If anything fails, stop and tell me the exact error and the one step
+   you need from me. Do not use Tailscale or open any inbound port.
+```
+
+#### Option B — manual setup
+
+You need: a free [Cloudflare account](https://dash.cloudflare.com/sign-up),
+Node.js (for `npx wrangler`), and this repo cloned.
+
+1. **Sign in to Cloudflare** (opens your browser; do not paste tokens
+   anywhere):
    ```bash
-   cd relay && npx wrangler deploy
-   npx wrangler secret put AGENT_TOKEN        # agent's relay_token
-   npx wrangler secret put CONTROLLER_TOKEN   # different secret, controller only
+   npx wrangler login
    ```
-2. On the PC: `.\muse-agent.exe --relay https://muse-relay.<you>.workers.dev`
-   (set `relay_token` in config to the AGENT_TOKEN value; defaults to the
-   local token if unset).
-3. From anywhere:
+2. **Generate two different tokens** and save both in your password
+   manager. Never commit them, paste them in chat, or reuse one for both
+   roles:
    ```bash
-   RELAY_URL=https://muse-relay.<you>.workers.dev CONTROLLER_TOKEN=... \
-     python3 tools/agentctl.py windows
+   # run twice, save each output separately
+   openssl rand -hex 32   # -> AGENT_TOKEN
+   openssl rand -hex 32   # -> CONTROLLER_TOKEN
+   ```
+   On Windows PowerShell without openssl:
+   ```powershell
+   -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
+   ```
+3. **Deploy the relay to your account:**
+   ```bash
+   cd relay
+   npx wrangler deploy
+   ```
+   Wrangler prints your relay URL:
+   `https://muse-relay.<your-subdomain>.workers.dev`
+   (first deploy may take a minute to go live; a 404 / error 1042 that
+   clears on retry is normal propagation).
+4. **Set the two Worker secrets** (Wrangler prompts you to paste each
+   value into your own terminal — that is the only place they go):
+   ```bash
+   npx wrangler secret put AGENT_TOKEN
+   npx wrangler secret put CONTROLLER_TOKEN
+   ```
+5. **Verify the relay:**
+   ```bash
+   curl https://muse-relay.<your-subdomain>.workers.dev/health
+   # -> {"ok":true}
+   curl -i https://muse-relay.<your-subdomain>.workers.dev/poll
+   # -> 401 unauthorized (good: no token, no access)
+   ```
+6. **Configure the PC agent.** In
+   `%LOCALAPPDATA%\MuseAgent\config.json` set:
+   ```json
+   "relay_url": "https://muse-relay.<your-subdomain>.workers.dev",
+   "relay_token": "<AGENT_TOKEN value>"
+   ```
+   Keep `lan` false. This config file now holds a secret — do not share
+   or commit it. Then start the agent:
+   ```powershell
+   .\muse-agent.exe --relay https://muse-relay.<your-subdomain>.workers.dev
+   # -> relay mode: long-polling https://muse-relay... (outbound HTTPS)
+   ```
+   (`--relay` also saves `relay_url`, so later runs are just
+   `.\muse-agent.exe`.)
+7. **Test from the controller** (any machine; token via environment, not
+   in a file or command history you share):
+   ```bash
+   RELAY_URL=https://muse-relay.<your-subdomain>.workers.dev \
+   CONTROLLER_TOKEN=<CONTROLLER_TOKEN value> \
+     python3 tools/agentctl.py ping
    RELAY_URL=... CONTROLLER_TOKEN=... \
      python3 tools/agentctl.py open_app '{"name":"Spotifast"}'
    RELAY_URL=... CONTROLLER_TOKEN=... \
      python3 tools/agentctl.py screenshot '{}' --save shot.png
    ```
+   Note: some Python/urllib builds get Cloudflare error 1010 on
+   workers.dev; if `agentctl.py` fails that way, use `curl` with the same
+   `Authorization: Bearer` header, or a different Python.
 
-The agent only ever dials out over HTTPS. Nothing inbound reaches the PC.
+**Rotating tokens:** generate new values, re-run both
+`wrangler secret put` commands, update `relay_token` in the PC config,
+restart `muse-agent.exe`. Old tokens stop working immediately. Rotate
+immediately if a token was ever pasted in chat, committed, or shared.
 
 ### Direct / LAN mode
 
