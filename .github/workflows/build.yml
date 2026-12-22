@@ -3,14 +3,10 @@ name: Build Windows exe
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Release tag to create (manual runs only)
-        required: false
-        default: v0.1.0
-        type: string
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -18,32 +14,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --release
       - name: Build release
-        run: cargo build --release --locked || cargo build --release
-      - name: Upload exe
+        run: cargo build --release
+      - name: Upload exes
         uses: actions/upload-artifact@v4
         with:
           name: muse-windows-x64
-          path: target/release/muse.exe
+          path: |
+            target/release/muse.exe
+            target/release/muse-agent.exe
           if-no-files-found: error
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download exe artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: muse-windows-x64
-          path: dist
-      - name: Publish GitHub release
+      - name: Publish release v0.2.0
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          name: muse-windows-rust ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          files: dist/muse.exe
-          fail_on_unmatched_files: true
-          generate_release_notes: true
+          tag_name: v0.2.0
+          name: v0.2.0 - Rust PC control agent
+          body: |
+            muse-agent.exe: lightweight Rust PC control agent (open apps,
+            windows/processes, click/type, screenshot, scoped files).
+            Token auth, outbound HTTPS relay, no Tailscale.
+            muse.exe: the original lightweight Muse web wrapper.
+            Unsigned exes: SmartScreen may warn (More info -> Run anyway).
+          files: |
+            target/release/muse.exe
+            target/release/muse-agent.exe
