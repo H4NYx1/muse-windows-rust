@@ -1,22 +1,31 @@
 # Muse for Windows (Rust)
 
-Two small Rust exes, no Electron:
+Unofficial, lightweight Rust tools for using Muse on Windows — no Electron.
+Not affiliated with Meta.
 
-- **`muse-agent.exe`** — PC control agent. Replaces the official Muse
-  desktop app's computer control (which used ~518 MB RAM / 13 processes)
-  with a single native exe: open apps, list windows/processes, click,
-  type, key combos, scroll, screenshot (PNG), clipboard, and file
-  list/read/write scoped to configured folders. Token-authenticated.
-  **No Tailscale, no port forwarding** — for remote control it makes an
-  *outbound* HTTPS long-poll to a relay you own (free Cloudflare Worker
-  in [`relay/`](relay/)).
-- **`muse.exe`** — lightweight wrapper window for Muse web (WebView2).
+## Versions — which one do you want?
 
-> Unofficial, not affiliated with Meta.
+| Version | Download | What it is |
+|---|---|---|
+| **v0.1.0** | `muse.exe` | **Browser wrapper.** A small native window (tao + wry/WebView2) that opens Muse web, instead of the heavy official desktop app / a full browser tab. It does **not** control your PC. |
+| **v0.2.0** (latest) | `muse-agent.exe` | **PC control agent.** A single native exe that lets an AI agent control this PC: open apps, list windows/processes, click, type, key combos, scroll, screenshot (PNG), clipboard, and file list/read/write scoped to configured folders. Token-authenticated. It is **not** a chat window. |
+
+The two are separate downloads in separate releases:
+
+- Want to *chat with Muse* in a light window → get `muse.exe` from the
+  **v0.1.0** release. It is intentionally **not** included in v0.2.0.
+- Want *PC control* (replacing the official Muse desktop app's computer
+  control, which used ~518 MB RAM / 13 processes) → get `muse-agent.exe`
+  from the **v0.2.0** release, then follow Agent setup below.
+- Want both → download each exe from its own release; they run independently.
+
+For remote control the agent needs **no Tailscale and no port forwarding** —
+it makes an *outbound* HTTPS long-poll to a relay you own (free Cloudflare
+Worker in [`relay/`](relay/)).
 
 ## Get the exes
 
-Releases → latest → download `muse-agent.exe` (and/or `muse.exe`).
+Releases → pick the version above → download its exe.
 Unsigned, so SmartScreen may warn: *More info → Run anyway*.
 
 ## Agent setup (Windows PC)
@@ -95,12 +104,13 @@ trusted LAN only. Prefer relay mode.
 
 ## Build it yourself
 
-Rust stable (MSVC on Windows) + VS Build Tools C++ workload; WebView2
-runtime for `muse.exe` only.
+Rust stable (MSVC on Windows) + VS Build Tools C++ workload. (WebView2
+runtime is only needed for the v0.1.0 `muse.exe` wrapper.)
 
 ```powershell
-cargo build --release
+cargo build --release --bin muse-agent   # v0.2.0 PC control agent
 .\target\release\muse-agent.exe --setup
+# cargo build --release --bin muse       # v0.1.0 browser wrapper (optional)
 ```
 
 ## License
