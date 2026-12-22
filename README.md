@@ -1,65 +1,107 @@
-# Muse for Windows (Rust wrapper)
+# Muse for Windows (Rust)
 
-Lightweight **unofficial** desktop wrapper for [Muse web](https://muse.ai),
-built in Rust. No Electron, no bundled Chromium — it uses the system
-**WebView2** runtime (Microsoft Edge) through [`wry`](https://crates.io/crates/wry)
-and a native window through [`tao`](https://crates.io/crates/tao).
-The release `.exe` is a few MB and RAM use is basically one Edge tab.
+Two small Rust exes, no Electron:
 
-> Not affiliated with Meta. This is just a window around the Muse website;
-> sign-in happens on muse.ai itself, inside the app's WebView2 profile.
+- **`muse-agent.exe`** — PC control agent. Replaces the official Muse
+  desktop app's computer control (which used ~518 MB RAM / 13 processes)
+  with a single native exe: open apps, list windows/processes, click,
+  type, key combos, scroll, screenshot (PNG), clipboard, and file
+  list/read/write scoped to configured folders. Token-authenticated.
+  **No Tailscale, no port forwarding** — for remote control it makes an
+  *outbound* HTTPS long-poll to a relay you own (free Cloudflare Worker
+  in [`relay/`](relay/)).
+- **`muse.exe`** — lightweight wrapper window for Muse web (WebView2).
 
-## Features
+> Unofficial, not affiliated with Meta.
 
-- Persistent sign-in: profile stored in `%LOCALAPPDATA%\MuseRust\WebView2`
-- Auth/Meta popups stay in-app (shared cookies, login works)
-- External links open in your default browser
-- `mailto:` / app links hand off to Windows
-- No console window, resizable native window (1280×860, min 800×600)
+## Get the exes
 
-## Get the .exe (no local build)
+Releases → latest → download `muse-agent.exe` (and/or `muse.exe`).
+Unsigned, so SmartScreen may warn: *More info → Run anyway*.
 
-Every push builds on GitHub Actions (Windows):
-
-1. Open the repo's **Actions** tab → latest **Build Windows exe** run
-2. Download the `muse-windows-x64` artifact → unzip → run `muse.exe`
-
-The exe is **unsigned**, so SmartScreen may warn on first run:
-*More info → Run anyway*. That's expected for a personal build.
-
-## Build it yourself (Windows)
-
-Requirements:
-
-- [Rust](https://rustup.rs) (stable, MSVC toolchain — the default on Windows)
-- Visual Studio Build Tools with the **Desktop development with C++** workload
-  (rustup's installer prompts for this)
-- Microsoft Edge **WebView2 Runtime** (preinstalled on Windows 11 and
-  current Windows 10; otherwise get the Evergreen installer from Microsoft)
+## Agent setup (Windows PC)
 
 ```powershell
-git clone https://github.com/H4NYx1/muse-windows-rust.git
-cd muse-windows-rust
-cargo build --release
-.\target\release\muse.exe
+.\muse-agent.exe --setup     # creates config, prints your token once
+.\muse-agent.exe             # local API on 127.0.0.1:8765
 ```
 
-Optional: pin to taskbar / Start by right-clicking `muse.exe` →
-*Pin to taskbar*, or create a shortcut.
+Config: `%LOCALAPPDATA%\MuseAgent\config.json`
+(token, port, `lan`, `relay_url`, `relay_token`, file `roots` —
+default Desktop/Documents/Downloads). `--rotate-token` mints a new token.
 
-## Config
+### Remote control via relay (recommended)
 
-- `MUSE_URL` env var overrides the start URL (default `https://muse.ai`).
-- To reset sign-in/profile, close the app and delete
-  `%LOCALAPPDATA%\MuseRust`.
+1. Deploy the relay (free Cloudflare account):
+   ```bash
+   cd relay && npx wrangler deploy
+   npx wrangler secret put AGENT_TOKEN        # agent's relay_token
+   npx wrangler secret put CONTROLLER_TOKEN   # different secret, controller only
+   ```
+2. On the PC: `.\muse-agent.exe --relay https://muse-relay.<you>.workers.dev`
+   (set `relay_token` in config to the AGENT_TOKEN value; defaults to the
+   local token if unset).
+3. From anywhere:
+   ```bash
+   RELAY_URL=https://muse-relay.<you>.workers.dev CONTROLLER_TOKEN=... \
+     python3 tools/agentctl.py windows
+   RELAY_URL=... CONTROLLER_TOKEN=... \
+     python3 tools/agentctl.py open_app '{"name":"Spotifast"}'
+   RELAY_URL=... CONTROLLER_TOKEN=... \
+     python3 tools/agentctl.py screenshot '{}' --save shot.png
+   ```
 
-## Notes / limits
+The agent only ever dials out over HTTPS. Nothing inbound reaches the PC.
 
-- Single window, no tray icon, no auto-update, no notifications —
-  it's a wrapper, not the official app. For the official Windows app use
-  the Microsoft Store / ai.meta.com/muse/download.
-- Downloads, uploads, clipboard and mic/camera prompts are handled by
-  WebView2 like in Edge.
+### Direct / LAN mode
+
+`AGENT_URL=http://127.0.0.1:8765 AGENT_TOKEN=... python3 tools/agentctl.py ping`
+
+`--lan` binds 0.0.0.0 for same-network control. That is **plain HTTP** —
+trusted LAN only. Prefer relay mode.
+
+## API
+
+`POST /cmd` with `Authorization: Bearer <token>`, body
+`{"action": "...", "params": {...}}` → `{"ok": true, "result": {...}}`.
+`GET /health` is unauthenticated and reveals only version.
+
+| action | params | result |
+|---|---|---|
+| `ping` | – | version, os |
+| `windows` | – | hwnd, title, class, pid, rect, foreground |
+| `processes` | – | pid, name |
+| `open_app` / `open_url` | `name` / `url` | opened |
+| `focus` | `hwnd` or `title_contains` | focused window |
+| `move` / `click` | `x`, `y` (+`button`, `double`) | ok |
+| `type` | `text` | ok (Unicode SendInput) |
+| `key` | `keys: ["ctrl","s"]` | ok |
+| `scroll` | `dy` (wheel notches) | ok |
+| `screenshot` | optional `title_contains` crop | `png_base64` |
+| `clipboard_get` / `clipboard_set` | `text` | text / ok |
+| `files_list` / `files_read` / `files_write` | `path` (+`content_base64`) | scoped to roots, ≤5 MB, no delete |
+
+## Security model
+
+- 256-bit random token, constant-time compare, 20 auth failures/min cap.
+- Relay uses **two** tokens (agent vs controller); leaking one doesn't
+  grant the other role. Relay traffic is HTTPS; the relay sees command
+  contents (incl. screenshots) — it's your own Worker, but know it.
+- File actions are confined to `roots`; traversal rejected; no delete.
+- Whoever holds a token effectively controls the PC. Treat tokens like
+  passwords; rotate with `--rotate-token` / `wrangler secret put`.
+- Runs as the logged-in user: cannot click UAC prompts or admin windows,
+  and `SetForegroundWindow` can be refused by Windows focus rules.
+
+## Build it yourself
+
+Rust stable (MSVC on Windows) + VS Build Tools C++ workload; WebView2
+runtime for `muse.exe` only.
+
+```powershell
+cargo build --release
+.\target\release\muse-agent.exe --setup
+```
 
 ## License
 

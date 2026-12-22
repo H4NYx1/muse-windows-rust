@@ -1,8 +1,8 @@
 [package]
 name = "muse-windows-rust"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Lightweight unofficial Rust/WebView2 wrapper for Muse web on Windows"
+description = "Lightweight Rust Muse wrapper + PC control agent for Windows"
 license = "MIT"
 publish = false
 
@@ -10,9 +10,21 @@ publish = false
 name = "muse"
 path = "src/main.rs"
 
-[dependencies]
+[[bin]]
+name = "muse-agent"
+path = "src/agent.rs"
+
+[target.'cfg(windows)'.dependencies]
 tao = "0.38"
 wry = "0.58"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# HTTPS client for the outbound relay poll (native-tls = Schannel on Windows).
+ureq = { version = "2", default-features = false, features = ["native-tls", "json"] }
+# PNG encode for screenshots.
+png = "0.17"
 
 [profile.release]
 opt-level = "s"
