@@ -25,16 +25,16 @@ jobs:
           path: |
             target/release/muse-agent.exe
           if-no-files-found: error
-      - name: Publish release v0.2.1
+      - name: Publish release v0.3.0
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.1
-          name: v0.2.1 - Rust PC control agent
+          tag_name: v0.3.0
+          name: v0.3.0 - Rust PC control agent
           body: |
             muse-agent.exe: lightweight Rust PC control agent (open apps,
             windows/processes, click/type, screenshot, scoped files).
             Token auth, outbound HTTPS relay, no Tailscale.
-            v0.2.1 fixes relay TLS (Unknown Scheme: no TLS backend) by using rustls; v0.2.0 relay mode was broken, use this build.
+            v0.3.0: native tray app, no terminal. Window UI (status/relay/last action/log), tray Start/Stop/Open/Quit, Start with Windows, approval popups (opt-in), notifications, update check. Close hides to tray; Quit from tray menu. --console keeps old terminal mode, --tray starts hidden (autostart).
             Unsigned exe: SmartScreen may warn (More info -> Run anyway).
             Note: muse.exe (the v0.1.0 browser wrapper) is not in this release; get it from the v0.1.0 release.
           files: |
